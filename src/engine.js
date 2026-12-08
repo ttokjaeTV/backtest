@@ -1,6 +1,7 @@
 /* 똑재TV 백테스트 계산기 — 계산 엔진 (화면과 분리, node 로 테스트)
  *
  * 월 단위(simulate)와 거래일 단위(simulateDaily) 두 가지. 둘 다 같은 계산 루프(run)를 쓴다.
+ * rolling 은 simulate 를 시작월마다 반복한다.
  * 모든 값은 원화(KRW). 미국 종목은 그 시점 매매기준율로 환산한다.
  *   fxMode 'krw'  : 환율 반영 (실제 원화 투자 결과)
  *   fxMode 'fixed': 환율 효과 제외 — 시작 시점 환율로 고정 (= 달러 기준 수익률)
@@ -67,7 +68,11 @@
   }
 
   function irrMonthly(flows) {                  // flows[t]: 그달 현금흐름(투자 = 음수)
-    const npv = r => flows.reduce((s, f, t) => s + f / Math.pow(1 + r, t), 0);
+    // 약 13년을 넘으면 r=-99% 에서 현재가치가 넘쳐(∞−∞=NaN) 월 100% 같은 엉뚱한 값이 나온다 → 그때만 끝 시점 가치(부호 같음)로 판정
+    const npv = r => {
+      const v = flows.reduce((s, f, t) => s + f / Math.pow(1 + r, t), 0);
+      return Number.isFinite(v) ? v : flows.reduce((s, f, t) => s + f * Math.pow(1 + r, flows.length - 1 - t), 0);
+    };
     let lo = -0.99, hi = 1.0;
     if (npv(lo) * npv(hi) > 0) return null;
     for (let i = 0; i < 200; i++) {
@@ -328,7 +333,84 @@
     });
   }
 
-  const api = { simulate, simulateDaily, monthsBetween, irrMonthly, xirr };
+  /**
+   * 롤링 — 시작월을 한 달씩 옮겨 가며 years 년 보유한 결과를 모두 구한다. 구간 하나는 simulate 그대로(월말 종가).
+   * o 는 simulate 와 같고 start~end 는 쓸 수 있는 전체 기간. curMonth(아직 안 끝난 달)부터는 뺀다.
+   * rate: 거치식(monthly=0) = 연평균(시간가중 cagr) · 적립식·혼합과 배당 현금 수령(배당 있음) = 내 돈 기준(irr, byMoney).
+   * loss: 최종 금액 < 넣은 돈.
+   * median 은 구간 수가 짝수면 가운데 두 값의 평균.
+   */
+  function rolling(o, years) {
+    let months = monthsBetween(o.start, o.end).filter(m => !o.curMonth || m < o.curMonth);
+    // 빈 달은 전체 기간에서 직전 값으로 채워 둔다 (그 달에 시작하는 구간도 계산되게)
+    const filled = map => new Map(fill(map, months).map((v, i) => [months[i], v]).filter(e => e[1] != null));
+    const assets = o.assets.map(a => ({ ...a, px: filled(a.px) }));
+    const fx = filled(o.fx || new Map());
+    const usd = assets.some(a => a.ccy === 'USD');
+    months = months.filter(m => assets.every(a => a.px.has(m)) && (!usd || fx.has(m)));
+    const len = years * 12, windows = [];
+    let byMoney = o.monthly > 0;
+    for (let i = 0; i + len < months.length; i++) {
+      const r = simulate({ ...o, assets, fx, start: months[i], end: months[i + len] });
+      // 배당 현금 수령은 위 결과 카드(cashHead)와 같은 조건이면 내 돈 기준. 배당 없는 구간의 거치식은 irr = cagr
+      const money = o.monthly > 0 || (!o.reinvest && r.irr != null && r.totalDiv > 0);
+      byMoney = byMoney || money;
+      windows.push({
+        start: months[i], end: months[i + len], rate: money ? r.irr : r.cagr,
+        loss: r.finalValue < r.invested - 0.5,          // 0.5원: 부동소수 오차는 손실로 세지 않는다
+      });
+    }
+    const ok = windows.filter(w => w.rate != null).sort((a, b) => a.rate - b.rate), k = ok.length;
+    return {
+      months: months.length, first: months[0], last: months[months.length - 1], windows, byMoney,
+      worst: ok[0] || null, best: ok[k - 1] || null,
+      median: k ? (ok[(k - 1) >> 1].rate + ok[k >> 1].rate) / 2 : null,
+      lossRatio: windows.length ? windows.filter(w => w.loss).length / windows.length : null,
+    };
+  }
+
+  /**
+   * 상장 전 추정 — 실제 상장 첫 달(m0) 이전을 같은 지수를 따르는 장기 상품(대용)으로 거슬러 채운다.
+   * target, proxy: { px: Map(월→가격), dv: Map(월→1주당 배당) }
+   * opt.fx  : 대용이 달러 상품이면 월별 환율 Map(항상 실제 환율 — 화면의 '환율 고정'과 무관), 국내 대용이면 없음
+   * opt.wht : 대용 배당에서 뺄 원천징수율 (국내상장 해외 ETF 는 펀드가 미국 배당에서 15% 를 떼인다)
+   * opt.tr  : 대상이 배당 기록이 없는 TR(분배금 재투자형) 상품이면 true → 대용 배당을 가격에 녹이고 배당은 0
+   * 연결: m0 에서 대용 원화가격 × k = 실제 가격이 되게 k 를 정해 그 이전 달 전체에 같은 k 를 곱한다.
+   *       배당도 같은 k 로 환산해 넣으므로, 추정 구간의 '가격+배당' 수익률은 대용의 총수익률과 같다(이중 계산 없음).
+   *       m0 달(직전 추정 달 → 첫 실제 달) 수익도 대용 총수익과 같게, 대상의 m0 배당이 없으면 대용 m0 배당(×k)을 넣는다.
+   * m0 부터는 실제 가격·배당을 그대로 둔다. 반환: { px, dv, estFrom, estUntil } (추정할 달이 없으면 estUntil=null)
+   */
+  function spliceProxy(target, proxy, opt = {}) {
+    const keys = [...target.px.keys()].sort(), m0 = keys[0];
+    const fxOf = m => opt.fx ? opt.fx.get(m) : 1;
+    const conv = m => { const p = proxy.px.get(m), f = fxOf(m); return p != null && f != null ? p * f : null; };
+    const none = { px: target.px, dv: target.dv, estFrom: null, estUntil: null };
+    if (!m0 || conv(m0) == null) return none;
+    const wht = opt.wht || 0, divOf = m => (proxy.dv.get(m) || 0) * fxOf(m) * (1 - wht);
+    const months = [...proxy.px.keys()].filter(m => m < m0 && conv(m) != null).sort();
+    if (!months.length) return none;
+    const px = new Map(), dv = new Map();
+    if (opt.tr) {
+      // 대용 총수익 지수를 m0 에서 실제 가격에 맞춘다: 한 달 수익 = (이번 달 가격 + 배당) / 지난달 가격
+      let v = target.px.get(m0);
+      const all = [...months, m0];
+      for (let i = all.length - 1; i > 0; i--) {
+        v = v * conv(all[i - 1]) / (conv(all[i]) + divOf(all[i]));
+        px.set(all[i - 1], v);
+      }
+    } else {
+      const k = target.px.get(m0) / conv(m0);
+      for (const m of months) { px.set(m, k * conv(m)); const d = divOf(m); if (d) dv.set(m, k * d); }
+      // m0 달 수익도 TR 경로처럼 대용 총수익으로: 대상이 m0 에 배당이 없을 때만 대용 m0 배당을 넣는다(대상 배당이 있으면 그쪽만 — 이중 계산 없음)
+      const d0 = divOf(m0);
+      if (d0 && !target.dv.get(m0)) dv.set(m0, k * d0);
+    }
+    target.px.forEach((v, m) => px.set(m, v));
+    target.dv.forEach((v, m) => { if (m >= m0) dv.set(m, v); });
+    return { px: new Map([...px].sort()), dv, estFrom: months[0], estUntil: months[months.length - 1] };
+  }
+
+  const api = { simulate, simulateDaily, rolling, spliceProxy, monthsBetween, irrMonthly, xirr };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.BT = api;
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -22,9 +22,12 @@ const S = {
   mode: 'mix', initial: 1000, monthly: 50,
   start: '', end: '', periodAuto: true,
   reinvest: true, rebalance: false, fxKRW: true,
+  est: false,                    // 상장 전 추정 (대용 상품으로 거슬러 계산, 월말 기준)
   freq: 'm', day: 'L', wd: 1,    // 일별 계산의 적립 주기 · 매월 적립일(1~28, 'L'=말일) · 매주 요일(1=월)
+  roll: 10,                      // 롤링 보유 기간(년)
 };
 let nextId = 1;
+let LAST_EST = null;             // 마지막 결과의 상장 전 추정 정보 (결과 복사용)
 let searchMarket = 'ALL';
 const U = new Map();             // 키 → 종목 정보
 let UL = [];                     // 검색용 배열
@@ -167,6 +170,110 @@ function loadAsset(key) {
     })().catch(e => { ASSET.delete(key); throw e; }));
   }
   return ASSET.get(key);
+}
+
+// ── 상장 전 추정 ────────────────────────────────────────
+// [대용 종목, 이름, 대상 코드] — 같은 지수를 따르는 오래된 상품. 겹치는 기간 2년 이상·연 수익률 차 1%p 이하·
+// 1년 수익률 차 표준편차 3%p 이하인 것만 넣었다(2026-12-08 점검. 빠진 것: 일부 S&P500·나스닥100, MSCI Korea TR←EWY, 니프티50, 금현물←GLD).
+// 미국 대용은 그달 말 매매기준율로 원화 환산하고 배당에서 미국 원천징수 15%를 뺀다. 분배금 기록이 없는 대상(TR)은 대용의 배당 재투자 수익률을 가격에 넣는다.
+const PROXY_TABLE = [
+  ['U:SPY', 'SPY×환율', ['360200', '360750', '379780', '379800', '433330', '444490', '449770']],
+  ['U:QQQ', 'QQQ×환율', ['133690', '367380', '368590', '379810', '476030']],
+  ['U:SCHD', 'SCHD×환율', ['402970', '446720', '458730', '489250']],
+  ['K:069500', 'KODEX 200', ['102110', '105190', '108590', '148020', '152100', '152870', '293180', '434960', '448100', '472840', '491700',
+    '278530', '294400', '295040', '310960', '332500', '332930', '361580', '491220']],
+  ['K:229200', 'KODEX 코스닥150', ['270810', '301400', '304770', '316670', '354500', '450910']],
+  ['K:292050', 'RISE KRX300', ['304760']],
+  ['K:226490', 'KODEX 코스피', ['277630', '302450', '305050']],
+  ['K:140950', '파워 코스피100', ['153270', '159800', '237350']],
+  ['K:168580', 'ACE 중국본토CSI300', ['192090', '283580', '463300']],
+  ['K:152380', 'KODEX 국채선물10년', ['289670', '295000']],
+  ['K:099140', 'KODEX 차이나H', ['245360']],
+  ['K:139270', 'TIGER 200 금융', ['284980']],
+  ['K:298340', 'PLUS 국채선물3년', ['432600']],
+  ['K:277640', 'TIGER 코스피대형주', ['337140']],
+  ['K:143860', 'TIGER 헬스케어', ['266420']],
+  ['K:138230', 'KIWOOM 미국달러선물', ['261240']],
+  ['K:328370', 'PLUS 코스피TR', ['359210']],
+  ['K:148070', 'KIWOOM 국고채10년', ['365780']],
+];
+const PROXY = new Map(PROXY_TABLE.flatMap(([proxy, label, codes]) => codes.map(c => ['K:' + c, { proxy, label }])));
+const US_WHT = 0.15;
+// 추정을 켰을 때 쓸 수 있는 첫 달 (대용이 대상보다 길 때만, 미국 대용은 환율 시작 이후)
+function estStartOf(key) {
+  const p = PROXY.get(key), it = U.get(key), q = p && U.get(p.proxy);
+  if (!it || !q) return '';
+  const s = q.mk === 'U' ? maxM(q.start, FX_START) : q.start;
+  return s < it.start ? s : '';
+}
+const PROXY_KEYS = new Set(PROXY_TABLE.map(x => x[0]));
+function estReason(it) {
+  if (PROXY_KEYS.has(it.key)) return '이미 같은 지수의 가장 긴 자료라 추정할 필요 없음';
+  if (it.mk === 'U') return '미국 상장 종목은 추정하지 않음';
+  if (it.kind !== 'ETF') return '개별 주식은 추정하지 않음';
+  const n = it.name;
+  if (/커버드콜|프리미엄|옵션|위클리/.test(n)) return '커버드콜·옵션형은 같은 전략의 오래된 자료가 없음';
+  if (/레버리지|2X|3X|울트라/i.test(n)) return '레버리지는 추정하지 않음';
+  if (/인버스|선물인버스/.test(n)) return '인버스는 추정하지 않음';
+  if (/액티브/.test(n)) return '액티브는 따라가는 지수가 없어 추정하지 않음';
+  if (/\(H\)|헤지/.test(n)) return '환헤지(H)는 헤지 비용을 되살릴 수 없어 추정하지 않음';
+  if (/TDF|TIF|혼합|자산배분/.test(n)) return '혼합형은 추정하지 않음';
+  return '같은 지수의 오래된 자료가 없거나, 겹치는 기간의 차이가 커서 추정하지 않음';
+}
+// 대상 실제 가격 앞에 대용 수익률을 이어 붙인 {px, dv, estFrom, estUntil, label} (추정할 게 없으면 null)
+async function loadEstAsset(key) {
+  const p = PROXY.get(key), it = U.get(key);
+  if (!p || !estStartOf(key)) return null;
+  const [t, q] = await Promise.all([loadAsset(key), loadAsset(p.proxy)]);
+  const us = U.get(p.proxy).mk === 'U';
+  const s = BT.spliceProxy(t, q, { fx: us ? FX : null, wht: us ? US_WHT : 0, tr: !it.div });
+  return s.estFrom ? { ...s, label: p.label } : null;
+}
+function renderEstStatus() {
+  const its = S.holdings.map(h => U.get(h.key)).filter(Boolean);
+  $('est-section').style.display = its.some(it => it.mk === 'K' && it.kind === 'ETF') ? '' : 'none';
+  $('est-status').innerHTML = its.map(it => {
+    const s = estStartOf(it.key);
+    return s ? `<div class="ok">✔ ${escapeHtml(it.label)} ← ${escapeHtml(PROXY.get(it.key).label)} (${s}부터 추정)</div>`
+      : `<div class="no">추정 불가 · ${escapeHtml(it.label)}: ${estReason(it)}</div>`;
+  }).join('');
+}
+// 대용 이름 뒤 조사 로/으로 (KODEX 200 → 으로, SPY×환율 → 로)
+function ro(s) {
+  const c = s.trim().slice(-1), h = c.charCodeAt(0) - 0xAC00;
+  const bat = h >= 0 && h < 11172 ? h % 28 : -1;            // 받침 (8 = ㄹ)
+  return s + ((bat > 0 && bat !== 8) || '036'.includes(c) ? '으로' : '로');
+}
+// 결과 r 에서 추정이 들어간 마지막 달(상장 첫 달 직전)과 상장 첫 달 — 상장 첫 달 수익률까지가 추정이다
+function estBounds(r) {
+  if (!r.est) return null;
+  return { until: r.est.until, m0: fromNum(mnum(r.est.until) + 1) };
+}
+// 그해 월 수익률 중 추정(상장 첫 달까지)이 들어 있으면 '추정'(전부)·'일부 추정'
+function estYearTag(year, eb, pre = '', post = '') {
+  if (!eb) return '';
+  const t = `${year}-12` <= eb.m0 ? '추정' : `${year}-01` <= eb.m0 ? '일부 추정' : '';
+  return t ? pre + t + post : '';
+}
+// 차트의 추정 구간: 0~i 번째 점(막대)까지 옅게 칠하고 '추정' 글씨. bar 면 i 번째 막대 오른쪽 끝까지
+function estShade(i, bar, low) {            // low: 낙폭 차트처럼 위쪽에 선이 붙는 차트는 글자를 아래에
+  return { id: 'estShade', beforeDatasetsDraw(c) {
+    const { ctx, chartArea: a, scales: { x } } = c;
+    const x1 = Math.min(a.right, x.getPixelForValue(i) + (bar ? (a.right - a.left) / Math.max(1, c.data.labels.length) / 2 : 0));
+    if (!(x1 > a.left)) return;
+    ctx.save();
+    ctx.fillStyle = 'rgba(58,47,38,.07)'; ctx.fillRect(a.left, a.top, x1 - a.left, a.bottom - a.top);
+    ctx.fillStyle = 'rgba(58,47,38,.6)'; ctx.font = '700 12px Pretendard, sans-serif'; ctx.textBaseline = low ? 'bottom' : 'top';
+    ctx.fillText('추정', a.left + 6, low ? a.bottom - 4 : a.top + 4);
+    ctx.restore();
+  } };
+}
+// 최대 낙폭의 고점이 추정 구간에 있는지
+function estPeak(r, eb) {
+  if (!eb) return false;
+  const t0 = r.months.indexOf(r.mddAt);
+  let pk = 0; for (let t = 0; t <= t0; t++) if (r.idx[t] >= r.idx[pk]) pk = t;
+  return r.months[pk] <= eb.until;
 }
 
 // ── 일별 데이터 ─────────────────────────────────────────
@@ -375,6 +482,7 @@ function renderHoldings() {
   }));
   $('add-holding-btn').disabled = S.holdings.length >= MAX_HOLDINGS;
   $('fx-section').style.display = S.holdings.some(h => h.key.startsWith('U:')) ? '' : 'none';
+  renderEstStatus();
   updateWeightTotal(); placeUnits();
 }
 function updateWeightTotal() {
@@ -389,19 +497,28 @@ function setCombo(str) {
 }
 
 // ── 기간 ────────────────────────────────────────────────
-function periodRange() {
+function periodRange(useDaily) {              // false 를 주면 일별 대상 조합이어도 월별 데이터 기간 (롤링용)
   const its = S.holdings.map(h => U.get(h.key)).filter(Boolean);
   if (!its.length) return null;
-  const daily = isDailySet(its.map(it => it.key));
-  // 일별이면 일별 데이터 기간, 아니면 월별 데이터 기간
-  const startOf = it => (daily ? dailyStartOf(it.key) : it.start);
+  // 상장 전 추정은 위 결과(월별)에만 — 롤링(useDaily=false)은 실제 자료만
+  const est = useDaily === undefined && S.est && its.some(it => estStartOf(it.key));
+  // 추정을 켜도 시작 달이 상장(일별 첫 달) 이후면 추정이 안 쓰이니 일별 그대로 — 상장 전부터 시작할 때만 월말 계산
+  // (기간 자동이면 시작 달 = 추정 포함 가장 이른 달)
+  const dailyOk = isDailySet(its.map(it => it.key));
+  const st = S.periodAuto || !S.start
+    ? its.reduce((m, it) => maxM(m, estStartOf(it.key) || it.start), its.some(it => it.mk === 'U') ? FX_START : '0000-00') : S.start;
+  const estMonthly = est && dailyOk && its.some(it => estStartOf(it.key) && st < dailyStartOf(it.key));
+  const daily = useDaily ?? (dailyOk && !estMonthly);
+  // 일별이면 일별 데이터 기간, 아니면 월별 데이터 기간. 추정을 켜면 추정 가능한 종목은 추정 첫 달부터 고를 수 있다
+  const startOf = it => (est && estStartOf(it.key)) || (daily ? dailyStartOf(it.key) : it.start);
   const lastOf = it => (daily ? maxM(DAILY.get(it.key).last.slice(0, 7), endOf(it)) : endOf(it));
   let lo = its.reduce((m, it) => maxM(m, startOf(it)), '0000-00'), limiter = its.find(it => startOf(it) === lo);
   const hi = its.reduce((m, it) => minM(m, lastOf(it)), '9999-99');
   if (its.some(it => it.mk === 'U') && lo < FX_START) { lo = FX_START; limiter = null; }
   // 시작 달은 그 달 종가를 쓰므로 데이터 첫 달부터 가능
   const safeLo = its.some(it => it.mk === 'K' && it.kind === '주식') ? maxM(lo, KR_STOCK_SAFE_START) : lo;
-  return { lo, hi, safeLo, daily, limiter: its.length > 1 ? limiter : null, limStart: limiter ? startOf(limiter) : '' };
+  return { lo, hi, safeLo, daily, est, estDaily: estMonthly,
+    limiter: its.length > 1 ? limiter : null, limStart: limiter ? startOf(limiter) : '' };
 }
 function applyPeriod() {
   const r = periodRange();
@@ -434,9 +551,10 @@ function readInputs() {
   S.initial = Math.max(0, Number($('initial').value) || 0);
   S.monthly = Math.max(0, Number($('monthly').value) || 0);
   S.reinvest = $('reinvest').checked; S.rebalance = $('rebalance').checked; S.fxKRW = $('fxmode').checked;
+  S.est = $('estimate').checked;
   S.day = $('buy-day').value === 'L' ? 'L' : +$('buy-day').value || 'L';
   S.wd = +$('buy-wd').value || 1;
-  const daily = isDailySet();
+  const daily = !!(periodRange() || {}).daily;
   $('initial-hint').textContent = fmtWon(S.initial * 1e4);
   $('monthly-hint').textContent = daily ? `한 달 ${fmtWon(S.monthly * 1e4)} (아래 주기로 나눠 넣음)` : `매달 말 ${fmtWon(S.monthly * 1e4)}`;
   $('initial-box').style.display = S.mode === 'dca' ? 'none' : '';
@@ -472,14 +590,17 @@ async function run() {
   if (range.daily) return runDaily(seq, hs, range, initial, monthly);
   let data;
   const useLive = S.end === LIVE.month;
-  let live = [];
+  let live = [], ests = [];
   try {
     data = await Promise.all(hs.map(h => loadAsset(h.key)));
     await loadFlags();
     if (useLive) live = await Promise.all(hs.map(h => loadLive(liveKind(U.get(h.key)))));
+    if (range.est) ests = await Promise.all(hs.map(h => loadEstAsset(h.key)));
   }
   catch (e) { return showEmpty('종목 데이터를 불러오지 못했습니다. 잠시 뒤 새로고침해 주세요.'); }
   if (seq !== runSeq) return;
+  // 상장 전 추정: 대용 수익률을 붙인 가격·분배금으로 바꾼다 (끄면 ests 가 비어 기존과 같음)
+  data = data.map((d, i) => ests[i] || d);
   const assets = hs.map((h, i) => {
     const it = U.get(h.key);
     let px = data[i].px;
@@ -498,9 +619,14 @@ async function run() {
     r = BT.simulate({ assets, fx, start: S.start, end: S.end, initial, monthly, reinvest: S.reinvest,
       rebalance: S.rebalance ? 12 : 0, fxMode: S.fxKRW ? 'krw' : 'fixed' });
   } catch (e) { return showEmpty(escapeHtml(e.message)); }
+  // 계산 기간 안에 추정 구간이 있는 종목만
+  const used = hs.map((h, i) => ests[i] && ests[i].estUntil >= S.start
+    ? { name: U.get(h.key).label, proxy: ests[i].label, from: maxM(ests[i].estFrom, S.start), until: ests[i].estUntil } : null).filter(Boolean);
+  r.est = used.length ? { list: used, until: used.reduce((m, x) => maxM(m, x.until), '0000-00') } : null;
   showEmpty('');
   render(r, hs, range, { initial, monthly });
   syncUrl();
+  loadRolling(seq, hs, initial, monthly);
 }
 // 일별 — 일별 데이터(어제 종가까지)에 이번 달이면 30분 시세를 오늘 값으로 붙인다
 async function runDaily(seq, hs, range, initial, monthly) {
@@ -534,6 +660,7 @@ async function runDaily(seq, hs, range, initial, monthly) {
   showEmpty('');
   render(r, hs, range, { initial, monthly });
   syncUrl();
+  loadRolling(seq, hs, initial, monthly);
 }
 
 // ── 결과 그리기 ─────────────────────────────────────────
@@ -549,18 +676,24 @@ function daysText(a, b) {
   const days = Math.round((Date.parse(b) - Date.parse(a)) / 864e5);
   return days < 60 ? `${days}일` : spanText(Math.round(days / 30.44));
 }
+// 급등락 표시가 있는 달 ('종목 YYYY-MM')
+function flaggedIn(hs, from, to) {
+  return hs.flatMap(h => (FLAGS.get(h.key) || []).filter(f => f.m >= from && f.m <= to && f.type !== 'gap').map(f => `${U.get(h.key).label} ${f.m}`));
+}
 function warnings(r, hs, range) {
   const out = [];
+  if (r.est) r.est.list.forEach(e => out.push(`<b>상장 전 추정</b> · ${escapeHtml(e.name)}의 <b>${e.from} ~ ${e.until}</b>은 실제 거래 결과가 아니라 <b>${escapeHtml(e.proxy)}</b>의 수익률로 거슬러 계산한 추정입니다${/×환율/.test(e.proxy) ? '(그달 말 매매기준율 환산, 분배금은 미국 원천징수 15% 뺌)' : ''}. 보수 차이는 고치지 않았습니다${/×환율/.test(e.proxy) ? ' — 상장 뒤 실제 ETF가 대용보다 해마다 0.5~1%p쯤 낮았던 경우가 많아, 추정 수익률은 실제보다 높게 나올 수 있습니다' : ''}.`));
+  if (range.est && range.estDaily) out.push('상장 전 추정을 켜서 일별 대신 월말 기준으로 계산했습니다.');
+  if (r.est) out.push('아래 「아무 때나 시작했어도」는 추정 없이 실제 상장 후 자료만 씁니다.');
   if (range.limiter && range.lo === S.start)
-    out.push(`가장 늦게 상장한 <b>${escapeHtml(range.limiter.label)}</b>(${range.limStart}) 때문에 그보다 앞선 기간은 계산할 수 없습니다.`);
+    out.push(range.est && estStartOf(range.limiter.key)
+      ? `가장 늦게 시작하는 <b>${escapeHtml(range.limiter.label)}</b>(상장 전 추정 포함 ${range.limStart}부터) 때문에 그보다 앞선 기간은 계산할 수 없습니다.`
+      : `가장 늦게 상장한 <b>${escapeHtml(range.limiter.label)}</b>(${range.limStart}) 때문에 그보다 앞선 기간은 계산할 수 없습니다.`);
   if (r.spanMonths < 36) out.push(`기간이 <b>${spanText(r.spanMonths)}</b>밖에 안 됩니다. 짧은 기간의 결과는 우연에 크게 좌우되니 긴 기간과 함께 보세요.`);
   const krS = hs.map(h => U.get(h.key)).filter(it => it.mk === 'K' && it.kind === '주식');
   if (krS.length && S.start < KR_STOCK_SAFE_START)
     out.push('국내 주식의 <b>2000년 이전 데이터</b>에는 값이 튀는 오류가 섞여 있을 수 있습니다.');
-  const flagged = [];
-  hs.forEach(h => (FLAGS.get(h.key) || []).forEach(f => {
-    if (f.m >= S.start && f.m <= S.end && f.type !== 'gap') flagged.push(`${U.get(h.key).label} ${f.m}`);
-  }));
+  const flagged = flaggedIn(hs, S.start, S.end);
   if (flagged.length)
     out.push(`한 달에 5배 이상 오르거나 80% 이상 빠진 구간이 있습니다: <b>${escapeHtml(flagged.slice(0, 4).join(', '))}</b>${flagged.length > 4 ? ` 외 ${flagged.length - 4}곳` : ''}. 실제 급등락일 수도, 데이터 오류일 수도 있습니다.`);
   if (!r.daily) {
@@ -576,17 +709,20 @@ function warnings(r, hs, range) {
 function render(r, hs, range, amt) {
   const yrs = spanText(r.spanMonths);
   const usdAny = hs.some(h => h.key.startsWith('U:'));
-  const badge = r.daily ? '<span class="calc-badge">일별 정밀 계산</span>' : '<span class="calc-badge monthly">월말 기준 계산</span>';
+  const eb = estBounds(r);
+  LAST_EST = r.est;
+  const badge = (r.daily ? '<span class="calc-badge">일별 정밀 계산</span>' : '<span class="calc-badge monthly">월말 기준 계산</span>') +
+    (eb ? `<span class="calc-badge est">${eb.until}까지 추정</span>` : '');
   const when = r.daily ? `${r.labels[0]} ~ ${r.labels[r.n]} (${yrs}) · 매 거래일 종가` + (S.mode !== 'lump' ? ` · ${freqText()} 적립` : '')
     : `${S.start} ~ ${S.end} (${yrs}) · 매달 말 종가${S.end === LIVE.month && S.liveStamp ? ` (이번 달은 ${escapeHtml(S.liveStamp)} 시세)` : ''}`;
   $('data-basis').innerHTML = badge + when +
     (usdAny ? ` · 미국 종목 ${S.fxKRW ? '원화 환산(매매기준율)' : `시작${r.daily ? '일' : ' 달'} 환율 ${r.fx0.toLocaleString()}원 고정`}` : '');
-  $('bt-warnings').innerHTML = warnings(r, hs, range).map(w => `<div class="bt-warn${(w.startsWith('가장 늦게') || w.startsWith('끝 월') || w.startsWith('이번 달은') || w.includes('월말 기준으로 계산했습니다')) ? ' soft' : ''}">${w}</div>`).join('');
-  $('group-desc').textContent = `${S.reinvest ? '배당 재투자' : '배당 현금 수령'} · ${S.rebalance ? '매년 리밸런싱' : '리밸런싱 안 함'} · 수수료·세금 제외`;
+  $('bt-warnings').innerHTML = warnings(r, hs, range).map(w => `<div class="bt-warn${(w.startsWith('가장 늦게') || w.startsWith('끝 월') || w.startsWith('이번 달은') || w.includes('월말 기준으로 계산했습니다') || w.includes('「아무 때나')) ? ' soft' : w.startsWith('<b>상장 전 추정') ? ' est' : ''}">${w}</div>`).join('');
+  $('group-desc').textContent = `${S.reinvest ? '배당 재투자' : '배당 현금 수령'} · ${S.rebalance ? '매년 리밸런싱' : '리밸런싱 안 함'} · 수수료·세금 제외${eb ? ` · ${eb.until}까지 상장 전 추정 포함` : ''}`;
 
   const gain = r.finalValue - r.invested;
   $('r-final').textContent = fmtWon(r.finalValue);
-  $('r-final-sub').textContent = S.reinvest ? `${yrs} 뒤 평가액` : `보유 ${fmtWon(r.holdings)} + 쌓인 배당 현금 ${fmtWon(r.cash)}`;
+  $('r-final-sub').textContent = (S.reinvest ? `${yrs} 뒤 평가액` : `보유 ${fmtWon(r.holdings)} + 쌓인 배당 현금 ${fmtWon(r.cash)}`) + (eb ? ' · 추정 포함' : '');
   $('r-invested').textContent = fmtWon(r.invested);
   $('r-invested-sub').textContent = [amt.initial ? `처음 ${fmtWon(amt.initial)}` : '', amt.monthly ? (r.daily && S.freq !== 'm' ? `${freqText()} ${r.contribCount.toLocaleString()}번 (한 달 ${fmtWon(amt.monthly)})` : `월 ${fmtWon(amt.monthly)} × ${r.contribCount}번`) : ''].filter(Boolean).join(' + ');
   $('r-gain').textContent = (gain >= 0 ? '+' : '') + fmtWon(gain);
@@ -600,12 +736,13 @@ function render(r, hs, range, amt) {
   $('r-cagr').className = 'stat-value ' + cls(head);
   $('r-cagr-sub').textContent = cashHead ? `배당 재투자 가정 시 연 ${pct(r.cagr)} (시간가중)`
     : r.irr != null && amt.monthly ? `내 돈 기준 연 ${pct(r.irr)}` : '상품 자체 성과(배당 포함)';
+  if (eb) $('r-cagr-sub').textContent += ' · 추정 포함';
   $('r-mdd').textContent = pctPlain(r.mdd);
   const rec = recovery(r);
-  $('r-mdd-sub').textContent = r.mdd > -0.001 ? '빠진 적 없음' : `${r.mddAt} 바닥 · ${rec ? `${rec.text} 만에 회복` : '아직 회복 전'}`;
+  $('r-mdd-sub').textContent = r.mdd > -0.001 ? '빠진 적 없음' : `${r.mddAt} 바닥 · ${rec ? `${rec.text} 만에 회복` : '아직 회복 전'}${estPeak(r, eb) ? ' · 추정 구간' : ''}`;
   if (r.worst) {
-    $('r-worst').textContent = pct(r.worst.ret); $('r-worst').className = 'stat-value ' + cls(r.worst.ret); $('r-worst-sub').textContent = `${r.worst.year}년`;
-    $('r-best').textContent = pct(r.best.ret); $('r-best').className = 'stat-value ' + cls(r.best.ret); $('r-best-sub').textContent = `${r.best.year}년`;
+    $('r-worst').textContent = pct(r.worst.ret); $('r-worst').className = 'stat-value ' + cls(r.worst.ret); $('r-worst-sub').textContent = `${r.worst.year}년${estYearTag(r.worst.year, eb, ' · ')}`;
+    $('r-best').textContent = pct(r.best.ret); $('r-best').className = 'stat-value ' + cls(r.best.ret); $('r-best-sub').textContent = `${r.best.year}년${estYearTag(r.best.year, eb, ' · ')}`;
   } else {
     ['r-worst', 'r-best'].forEach(id => { $(id).textContent = '-'; $(id).className = 'stat-value'; $(id + '-sub').textContent = '1월~12월이 다 들어간 해가 없음'; });
   }
@@ -615,6 +752,78 @@ function render(r, hs, range, amt) {
   drawCharts(r);
   drawTables(r, hs);
   drawInsight(r, hs, rec);
+}
+
+// ── 아무 때나 시작했어도 (롤링) ──────────────────────────
+// 위 결과가 일별이어도 여기는 항상 월말 종가. 기간은 입력한 시작·끝이 아니라 조합의 전체 가능 기간.
+let rollArgs = null, rollLine = '';          // 마지막 계산 조건(보유 기간 버튼은 이것만 다시 계산) · 결과 복사용 한 줄
+async function loadRolling(seq, hs, initial, monthly) {
+  rollArgs = null; rollLine = '';
+  $('roll-body').style.opacity = .4;
+  const range = periodRange(false);
+  let data;
+  try {
+    data = await Promise.all(hs.map(h => loadAsset(h.key)));
+    await new Promise(r => setTimeout(r, 30));      // 위 결과를 먼저 그린 뒤 계산
+  } catch (e) { if (seq === runSeq) rollMessage('롤링 계산에 필요한 월별 데이터를 불러오지 못했습니다.'); return; }
+  if (seq !== runSeq) return;
+  const assets = hs.map((h, i) => {
+    const it = U.get(h.key);
+    return { key: h.key, name: it.label, ccy: it.mk === 'U' ? 'USD' : 'KRW', px: data[i].px, dv: data[i].dv, w: h.w };
+  });
+  rollArgs = { hs, limiter: range.limiter, limStart: range.limStart,
+    o: { assets, fx: FX, start: range.safeLo, end: range.hi, curMonth: LIVE.month, initial, monthly, reinvest: S.reinvest,
+      rebalance: S.rebalance ? 12 : 0, fxMode: S.fxKRW ? 'krw' : 'fixed' } };
+  drawRolling();
+}
+function rollMessage(msg) {
+  $('roll-msg').style.display = msg ? '' : 'none';
+  $('roll-msg').textContent = msg;
+  $('roll-body').style.display = msg ? 'none' : '';
+  if (msg) $('roll-sub').textContent = '보유 기간을 정해 모든 시작월의 결과를 비교합니다';
+}
+function drawRolling() {
+  if (!rollArgs) return;
+  const { o, hs, limiter, limStart } = rollArgs;
+  let r;
+  try { r = BT.rolling(o, S.roll); } catch (e) { return rollMessage(e.message); }
+  const span = Math.max(0, r.months - 1);
+  document.querySelectorAll('#roll-seg button').forEach(b => {
+    b.disabled = +b.dataset.v * 12 > span;
+    b.classList.toggle('on', +b.dataset.v === S.roll);
+    b.setAttribute('aria-pressed', +b.dataset.v === S.roll);
+  });
+  if (!r.worst) {
+    const why = limiter ? ` (가장 늦게 상장한 종목: ${limiter.label} ${limStart}부터)` : '';
+    return rollMessage(span < 60 ? `데이터가 ${spanText(span)}뿐이라 5년 롤링도 불가합니다${why}.`
+      : `데이터가 ${spanText(span)}뿐이라 ${S.roll}년 롤링 불가${why}. 위에서 더 짧은 기간을 골라 주세요.`);
+  }
+  rollMessage('');
+  $('roll-body').style.opacity = '';
+  const ws = r.windows, n = ws.length, lost = ws.filter(w => w.loss).length;
+  const metric = r.byMoney ? '내 돈 기준 연수익률' : '시간가중 연평균 수익률';
+  const term = `${S.roll}년 ${o.monthly > 0 ? '투자' : '보유'}`;
+  $('roll-sub').textContent = `${term} · 시작월 ${ws[0].start} ~ ${ws[n - 1].start}, ${n.toLocaleString()}개 구간 (데이터 ${r.first} ~ ${r.last}) · ${metric}`;
+  const put = (id, v, sub) => { $(id).textContent = `연 ${pct(v)}`; $(id).className = 'stat-value ' + cls(v); $(id + '-sub').textContent = sub; };
+  put('roll-worst', r.worst.rate, `${r.worst.start} 시작 → ${r.worst.end}`);
+  put('roll-median', r.median, '절반은 이보다 높고 절반은 낮음');
+  put('roll-best', r.best.rate, `${r.best.start} 시작 → ${r.best.end}`);
+  $('roll-loss').textContent = pctPlain(r.lossRatio);
+  $('roll-loss-sub').textContent = `${n.toLocaleString()}개 중 ${lost.toLocaleString()}개가 넣은 돈보다 적게 끝남`;
+  const flagged = flaggedIn(hs, r.first, r.last);
+  $('roll-flag').style.display = flagged.length ? '' : 'none';
+  $('roll-flag').textContent = flagged.length ? `전체 기간에 급등락(또는 데이터 오류) 가능 구간이 있습니다: ${flagged.slice(0, 4).join(', ')}${flagged.length > 4 ? ` 외 ${flagged.length - 4}곳` : ''}` : '';
+  const opt = baseOpts(axisPct);
+  opt.plugins = { legend: { display: false }, tooltip: { callbacks: {
+    title: c => `${ws[c[0].dataIndex].start} 시작 → ${ws[c[0].dataIndex].end}`,
+    label: c => `연 ${axisPct(c.parsed.y)}${ws[c.dataIndex].loss ? ' · 원금 손실' : ''}` } } };
+  opt.scales.y.suggestedMin = 0;
+  opt.scales.y.grid = { color: c => c.tick.value === 0 ? 'rgba(58,47,38,.45)' : 'rgba(58,47,38,.07)' };
+  chart('c5', { type: 'line', data: { labels: ws.map(w => w.start), datasets: [
+    { label: '시작월별 연수익률', data: ws.map(w => w.rate), borderColor: COLORS[0], borderWidth: 1.8, pointRadius: n > 1 ? 0 : 4, tension: .1,
+      fill: { target: 'origin', above: 'rgba(217,84,43,.10)', below: 'rgba(46,94,138,.30)' } },
+  ] }, options: opt });
+  rollLine = `${term}를 모든 시작월로(${n}개 구간·월말 기준): ${metric} 최악 ${pct(r.worst.rate)}(${r.worst.start} 시작) · 중간 ${pct(r.median)} · 최고 ${pct(r.best.rate)}(${r.best.start} 시작) · 손실로 끝난 비율 ${pctPlain(r.lossRatio)}`;
 }
 
 function baseOpts(yFmt) {
@@ -628,6 +837,7 @@ function baseOpts(yFmt) {
   };
 }
 function chart(id, cfg) { if (charts[id]) charts[id].destroy(); charts[id] = new Chart($(id), cfg); }
+const axisPct = (v, axis) => axis ? Math.round(v * 100) + '%' : (v * 100).toFixed(1) + '%';
 // 차트용 점 줄이기 — 일별은 수천 개라 구간별 마지막 값으로 줄이되, 낙폭은 구간 최저값을 남겨 바닥이 사라지지 않게 한다
 function chartSeries(r) {
   const N = r.n + 1, MAX = 900;
@@ -644,25 +854,32 @@ function chartSeries(r) {
 function drawCharts(r) {
   const won = (v, axis) => axis ? fmtShort(v) : fmtWon(v);
   const cs = chartSeries(r);
-  $('c1-sub').textContent = `${r.daily ? '매 거래일' : '매달 말'} 평가액 (배당을 현금으로 받으면 쌓인 현금 포함)`;
-  chart('c1', { type: 'line', data: { labels: cs.labels, datasets: [
-    { label: '최종 금액', data: cs.val, borderColor: COLORS[0], backgroundColor: 'rgba(217,84,43,.08)', fill: true, borderWidth: 2.2, pointRadius: 0, tension: .15 },
+  // 상장 전 추정: iu = 추정 가격으로 평가한 마지막 점. 그다음 점(상장 첫 달)까지 가는 선도 추정 수익률이라 점선
+  const eb = estBounds(r), iu = eb ? cs.labels.reduce((k, m, i) => (m <= eb.until ? i : k), -1) : -1;
+  const estPl = iu >= 0 ? [estShade(Math.min(cs.labels.length - 1, iu + 1))] : [];
+  const seg = iu >= 0 ? { borderDash: c => (c.p0DataIndex <= iu ? [5, 4] : undefined) } : undefined;
+  $('c1-sub').textContent = `${r.daily ? '매 거래일' : '매달 말'} 평가액 (배당을 현금으로 받으면 쌓인 현금 포함)${iu >= 0 ? ` · 회색 바탕 점선 구간(~${eb.until})은 상장 전 추정` : ''}`;
+  chart('c1', { type: 'line', plugins: estPl, data: { labels: cs.labels, datasets: [
+    { label: '최종 금액', data: cs.val, borderColor: COLORS[0], backgroundColor: 'rgba(217,84,43,.08)', fill: true, borderWidth: 2.2, pointRadius: 0, tension: .15, segment: seg },
     { label: '넣은 돈', data: cs.inv, borderColor: COLORS[3], borderDash: [6, 4], borderWidth: 1.8, pointRadius: 0, fill: false, stepped: true },
   ] }, options: baseOpts(won) });
-  const p = (v, axis) => axis ? Math.round(v * 100) + '%' : (v * 100).toFixed(1) + '%';
-  chart('c2', { type: 'line', data: { labels: cs.labels, datasets: [
-    { label: '고점 대비', data: cs.dd, borderColor: '#2E5E8A', backgroundColor: 'rgba(46,94,138,.15)', fill: true, borderWidth: 1.6, pointRadius: 0, tension: .1 },
+  const p = axisPct;
+  chart('c2', { type: 'line', plugins: iu >= 0 ? [estShade(Math.min(cs.labels.length - 1, iu + 1), false, true)] : [], data: { labels: cs.labels, datasets: [
+    { label: '고점 대비', data: cs.dd, borderColor: '#2E5E8A', backgroundColor: 'rgba(46,94,138,.15)', fill: true, borderWidth: 1.6, pointRadius: 0, tension: .1, segment: seg },
   ] }, options: Object.assign(baseOpts(p), { plugins: { legend: { display: false }, tooltip: { callbacks: { label: c => `고점 대비 ${p(c.parsed.y)}` } } } }) });
   const ys = r.yearly;
-  chart('c3', { type: 'bar', data: { labels: ys.map(y => y.partial ? `${y.year}*` : y.year), datasets: [
-    { label: '연 수익률', data: ys.map(y => y.ret), backgroundColor: ys.map(y => y.ret >= 0 ? 'rgba(200,64,42,.8)' : 'rgba(46,94,138,.8)'), borderRadius: 4 },
-  ] }, options: Object.assign(baseOpts(p), { plugins: { legend: { display: false }, tooltip: { callbacks: { label: c => `연 수익률 ${(c.parsed.y * 100).toFixed(1)}%` } } } }) });
+  // 추정이 들어간 해는 막대를 옅게 + 회색 바탕
+  const yt = ys.map(y => estYearTag(y.year, eb)), yu = yt.reduce((k, t, i) => (t ? i : k), -1);
+  const yPl = yu >= 0 ? [estShade(yu, true)] : [], ya = i => (yt[i] ? '.4' : '.8');
+  chart('c3', { type: 'bar', plugins: yPl, data: { labels: ys.map(y => y.partial ? `${y.year}*` : y.year), datasets: [
+    { label: '연 수익률', data: ys.map(y => y.ret), backgroundColor: ys.map((y, i) => y.ret >= 0 ? `rgba(200,64,42,${ya(i)})` : `rgba(46,94,138,${ya(i)})`), borderRadius: 4 },
+  ] }, options: Object.assign(baseOpts(p), { plugins: { legend: { display: false }, tooltip: { callbacks: { label: c => `연 수익률 ${(c.parsed.y * 100).toFixed(1)}%${yt[c.dataIndex] ? ` (${yt[c.dataIndex]})` : ''}` } } } }) });
   $('c4-card').style.display = r.totalDiv > 0 ? '' : 'none';
   if (r.totalDiv > 0) {
     $('c4-sub').textContent = S.reinvest ? '받자마자 다시 투자한 배당 (재투자 덕에 해마다 늘어나는지 보세요)' : '현금으로 받은 배당 — 이 돈을 생활비로 썼다고 보면 됩니다';
-    chart('c4', { type: 'bar', data: { labels: ys.map(y => y.partial ? `${y.year}*` : y.year), datasets: [
-      { label: '받은 배당', data: ys.map(y => y.div), backgroundColor: 'rgba(139,111,71,.75)', borderRadius: 4 },
-    ] }, options: Object.assign(baseOpts(won), { plugins: { legend: { display: false }, tooltip: { callbacks: { label: c => `받은 배당 ${fmtWon(c.parsed.y)}` } } } }) });
+    chart('c4', { type: 'bar', plugins: yPl, data: { labels: ys.map(y => y.partial ? `${y.year}*` : y.year), datasets: [
+      { label: '받은 배당', data: ys.map(y => y.div), backgroundColor: ys.map((y, i) => (yt[i] ? 'rgba(139,111,71,.35)' : 'rgba(139,111,71,.75)')), borderRadius: 4 },
+    ] }, options: Object.assign(baseOpts(won), { plugins: { legend: { display: false }, tooltip: { callbacks: { label: c => `받은 배당 ${fmtWon(c.parsed.y)}${yt[c.dataIndex] ? ` (${yt[c.dataIndex]})` : ''}` } } } }) });
   }
 }
 function drawTables(r, hs) {
@@ -673,12 +890,13 @@ function drawTables(r, hs) {
   $('asset-table').innerHTML = `<thead><tr><th>종목</th><th>목표 비중</th><th>${pxHead}</th><th>받은 배당</th><th>마지막 평가액</th></tr></thead><tbody>` +
     r.perAsset.map((a, i) => {
       const it = U.get(a.key);
-      return `<tr><td class="name">${escapeHtml(it.label)}<span class="sub">${it.mk === 'K' ? '국내' : '미국'} ${it.kind} · ${escapeHtml(it.code)}</span></td>
+      const e = r.est && r.est.list.find(x => x.name === it.label);
+      return `<tr><td class="name">${escapeHtml(it.label)}<span class="sub">${it.mk === 'K' ? '국내' : '미국'} ${it.kind} · ${escapeHtml(it.code)}</span>${e ? `<span class="sub est">${e.until}까지 ${escapeHtml(ro(e.proxy))} 추정</span>` : ''}</td>
         <td>${pctPlain(a.w, 0)}</td><td class="${cls(a.priceRet)}">${pct(a.priceRet)}${a.ccy === 'USD' && S.fxKRW ? `<span class="sub">달러 기준 ${pct(a.priceRetLocal)}</span>` : ''}</td><td>${fmtWon(a.div)}</td>
         <td>${fmtWon(a.value)}<span class="sub">지금 비중 ${tot ? pctPlain(a.value / tot) : '-'}</span></td></tr>`;
     }).join('') + '</tbody>';
   $('year-table').innerHTML = `<thead><tr><th>연도</th><th>수익률</th><th>연말 금액</th><th>넣은 돈(누적)</th><th>받은 배당</th></tr></thead><tbody>` +
-    r.yearly.map(y => `<tr class="${y.partial ? 'partial' : ''}"><td>${y.year}${y.partial ? '<span class="sub">1년 미만</span>' : ''}</td>
+    r.yearly.map(y => `<tr class="${[y.partial ? 'partial' : '', estYearTag(y.year, estBounds(r)) ? 'est' : ''].join(' ').trim()}"><td>${y.year}${y.partial ? '<span class="sub">1년 미만</span>' : ''}${estYearTag(y.year, estBounds(r), '<span class="sub est">', '</span>')}</td>
       <td class="${cls(y.ret)}">${pct(y.ret)}</td><td>${fmtWon(y.value)}</td><td>${fmtWon(y.invested)}</td><td>${fmtWon(y.div)}</td></tr>`).join('') + '</tbody>';
 }
 function drawInsight(r, hs, rec) {
@@ -688,27 +906,30 @@ function drawInsight(r, hs, rec) {
   let d = `${escapeHtml(who)}에 투자했다면 연평균 <strong>${pct(r.cagr)}</strong>(배당 포함, 상품 자체 성과)였습니다. `;
   if (!S.reinvest && r.irr != null && r.totalDiv > 0)
     d += `다만 이 숫자는 배당을 바로 재투자했다고 가정한 값이고, 배당을 현금으로 받아 쌓아 두면 <strong>실제 내 돈 기준으로는 연 ${pct(r.irr)}</strong>입니다. `;
-  if (r.mdd < -0.001) d += `하지만 그 사이 고점 대비 <strong>${pctPlain(r.mdd)}</strong>까지 빠진 적이 있고(${r.mddAt}), ${rec ? `원래 수준을 되찾는 데 <strong>${rec.text}</strong>이 걸렸습니다` : '아직 그 고점을 되찾지 못했습니다'}. `;
-  if (r.worst) d += `최악의 해는 ${r.worst.year}년(${pct(r.worst.ret)})이었습니다. `;
+  const eb = estBounds(r), mddEst = estPeak(r, eb);
+  if (r.mdd < -0.001) d += `하지만 그 사이 고점 대비 <strong>${pctPlain(r.mdd)}</strong>까지 빠진 적이 있고(${r.mddAt}${mddEst ? ', 추정 구간 포함' : ''}), ${rec ? `원래 수준을 되찾는 데 <strong>${rec.text}</strong>이 걸렸습니다` : '아직 그 고점을 되찾지 못했습니다'}. `;
+  if (r.worst) d += `최악의 해는 ${r.worst.year}년(${pct(r.worst.ret)}${estYearTag(r.worst.year, eb, ', ')})이었습니다. `;
   d += '<br><br>최종 금액만큼 중요한 건 <strong>그 하락 구간을 실제로 버틸 수 있었는지</strong>입니다. 같은 종목도 기간을 바꾸면 결과가 크게 달라지니, 위의 빠른 기간 버튼으로 하락장 전후도 꼭 돌려 보세요.';
   if (hs.some(h => h.key.startsWith('U:')) && S.fxKRW && r.fxN) {
     const fxr = r.fxN / r.fx0 - 1;
     d += `<br><br>💱 같은 기간 원/달러 환율은 ${r.fx0.toLocaleString()}원 → ${r.fxN.toLocaleString()}원(${pct(fxr)})으로, 미국 종목 결과에 그만큼 ${fxr >= 0 ? '보탬이' : '손해가'} 됐습니다. 위 환율 스위치를 끄면 달러 기준 성과를 볼 수 있습니다.`;
   }
   if (!S.reinvest && r.totalDiv > 0) d += `<br><br>💵 배당을 현금으로 받았다면 최근 ${divAvgMonths(r)}개월 동안 한 달 평균 <strong>${fmtWonFine(r.monthlyDivAvg)}</strong>을 받은 셈입니다.`;
+  if (r.est) d += `<br><br>🧭 ${r.est.until}까지는 실제 거래 결과가 아니라 ${escapeHtml(ro([...new Set(r.est.list.map(e => e.proxy))].join('·')))} 거슬러 계산한 <strong>상장 전 추정</strong>이 들어 있습니다. 실제 상장 후 결과만 보려면 위 추정 스위치를 끄세요.`;
   $('insight-desc').innerHTML = d;
   // 결과 들고 다음 계산기로: 이 연평균 수익률로 목표금액, 이 낙폭의 회복 (값은 주소로 넘김)
-  const nx = [];
+  // 상장 전 추정이 섞인 연평균은 넘기지 않는다 (목표금액 링크 숨김, 회복 링크는 수익률 없이)
+  const nx = [], rateOk = !r.est && r.cagr > 0 && r.cagr * 100 <= 30;
   const yrs = Math.min(80, Math.max(1, Math.round(r.spanMonths / 12)));
-  if (r.cagr > 0 && r.cagr * 100 <= 30) {
+  if (rateOk) {
     const g = new URLSearchParams({ mode: 'fv', rate: (r.cagr * 100).toFixed(2), years: yrs, from: 'backtest',
       current: S.mode === 'dca' ? 0 : Math.round(S.initial), monthly: S.mode === 'lump' ? 0 : Math.round(S.monthly) });
     nx.push(`<a class="cta-link secondary" href="https://ttokjaetv.github.io/goal-calc/?${g}" target="_blank" rel="noopener">연 ${pctPlain(r.cagr)}가 앞으로도 나온다면? 목표금액 계산 →</a>`);
   }
   if (r.mdd < -0.05) {
     const l = new URLSearchParams({ mode: 'rate', loss: (-r.mdd * 100).toFixed(1) });
-    if (r.cagr > 0 && r.cagr * 100 <= 30) l.set('rate', (r.cagr * 100).toFixed(2));
-    nx.push(`<a class="cta-link secondary" href="https://ttokjaetv.github.io/loss-recovery/?${l}" target="_blank" rel="noopener">${pctPlain(r.mdd)} 빠지면 회복까지 얼마나? →</a>`);
+    if (rateOk) l.set('rate', (r.cagr * 100).toFixed(2));
+    nx.push(`<a class="cta-link secondary" href="https://ttokjaetv.github.io/loss-recovery/?${l}" target="_blank" rel="noopener">${pctPlain(r.mdd)}${mddEst ? '(추정 포함)' : ''} 빠지면 회복까지 얼마나? →</a>`);
   }
   $('insight-next').innerHTML = nx.join('');
 }
@@ -724,6 +945,8 @@ function stateQuery() {
   if (S.freq !== 'm') p.set('freq', S.freq);
   if (S.freq === 'm' && S.day !== 'L') p.set('day', S.day);
   if (S.freq === 'w') p.set('wd', S.wd);
+  if (S.roll !== 10) p.set('roll', S.roll);
+  if (S.est) p.set('est', 1);                  // 상장 전 추정 — 켰을 때만 (예전 링크와 같은 모양)
   return p.toString();
 }
 function syncUrl() { try { history.replaceState(null, '', '?' + stateQuery()); } catch (e) { /* file:// 등 */ } }
@@ -745,6 +968,8 @@ function readUrl() {
   const day = p.get('day');
   if (/^\d+$/.test(day || '') && +day >= 1 && +day <= 28) S.day = +day;
   if (/^[1-5]$/.test(p.get('wd') || '')) S.wd = +p.get('wd');
+  if (['5', '10', '15', '20'].includes(p.get('roll'))) S.roll = +p.get('roll');
+  $('estimate').checked = p.get('est') === '1';
   return true;
 }
 function copyText() {
@@ -752,8 +977,8 @@ function copyText() {
   const names = S.holdings.filter(h => U.has(h.key)).map(h => `${U.get(h.key).label} ${h.w}%`).join(', ');
   return [`[백테스트] ${names}`, `${S.start} ~ ${S.end} · ${$('group-desc').textContent}`,
     `넣은 돈 ${v('r-invested')} → 최종 ${v('r-final')} (${v('r-gain-sub')})`,
-    `${v('r-cagr-label')} ${v('r-cagr')}${S.reinvest ? '' : ` · ${v('r-cagr-sub')}`} · 최대 낙폭 ${v('r-mdd')} · 최악의 해 ${v('r-worst')} (${v('r-worst-sub')})`,
-    `받은 배당 ${v('r-div')}`, location.href].join('\n');
+    `${v('r-cagr-label')} ${v('r-cagr')}${S.reinvest ? '' : ` · ${v('r-cagr-sub')}`} · 최대 낙폭 ${v('r-mdd')}${v('r-mdd-sub').includes('추정') ? ' (추정 구간 포함)' : ''} · 최악의 해 ${v('r-worst')} (${v('r-worst-sub')})`,
+    `받은 배당 ${v('r-div')}`, LAST_EST ? `※ ${LAST_EST.until}까지는 ${ro([...new Set(LAST_EST.list.map(e => e.proxy))].join('·'))} 거슬러 계산한 상장 전 추정(실제 거래 결과 아님${LAST_EST.list.some(e => /×환율/.test(e.proxy)) ? ', 보수 차이를 빼지 않아 실제보다 높게 나올 수 있음' : ''})` : '', rollLine, location.href].filter(Boolean).join('\n');
 }
 async function copy(s, btn) {
   try { await navigator.clipboard.writeText(s); } catch (e) {
@@ -776,9 +1001,12 @@ function bind() {
   document.querySelectorAll('#freq-seg button').forEach(b => b.addEventListener('click', () => {
     S.freq = b.dataset.v; document.querySelectorAll('#freq-seg button').forEach(x => x.classList.toggle('on', x === b)); schedule();
   }));
+  document.querySelectorAll('#roll-seg button').forEach(b => b.addEventListener('click', () => {
+    S.roll = +b.dataset.v; syncUrl(); drawRolling();
+  }));
   ['buy-day', 'buy-wd'].forEach(id => $(id).addEventListener('change', schedule));
   ['initial', 'monthly'].forEach(id => $(id).addEventListener('input', () => { placeUnits(); schedule(); }));
-  ['reinvest', 'rebalance', 'fxmode'].forEach(id => $(id).addEventListener('change', schedule));
+  ['reinvest', 'rebalance', 'fxmode', 'estimate'].forEach(id => $(id).addEventListener('change', schedule));
   $('start').addEventListener('change', () => { if ($('start').value) { S.start = $('start').value; S.periodAuto = false; schedule(); } });
   $('end').addEventListener('change', () => { if ($('end').value) { S.end = $('end').value; S.periodAuto = false; schedule(); } });
   document.querySelectorAll('#quick-periods [data-q]').forEach(b => b.addEventListener('click', () => quickPeriod(b.dataset.q)));

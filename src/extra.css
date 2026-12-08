@@ -4,6 +4,9 @@
   .seg { display: inline-flex; background: var(--bg-alt); border: 1.5px solid var(--border); border-radius: 12px; padding: 3px; gap: 3px; flex-wrap: wrap; }
   .seg button { border: 0; background: transparent; color: var(--ink-soft); font: inherit; font-size: 14px; font-weight: 700; padding: 9px 16px; border-radius: 9px; cursor: pointer; }
   .seg button.on { background: var(--dark-warm); color: var(--white); }
+  .seg button:disabled { opacity: .35; cursor: not-allowed; }
+  .bt-roll .seg { margin: 0 0 14px; }
+  .bt-roll-note { margin: 12px 0 0; font-size: 12.5px; line-height: 1.65; color: var(--ink-mute); font-weight: 600; }
   .bt-period { display: flex; align-items: center; gap: 8px; }
   .bt-period input { min-width: 0; flex: 1; }
   .bt-period span { color: var(--ink-mute); font-weight: 700; }
@@ -64,3 +67,12 @@
 /* 결과 들고 다음 계산기로 */
 .insight-tools { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
 .insight-tools .cta-link { cursor: pointer; }
+
+/* 상장 전 추정 */
+.calc-badge.est { background: #FFF7E6; color: #8A5A00; border: 1px dashed #D9A93F; }
+.bt-warn.est { background: #FFF9EC; border: 1px dashed #D9A93F; color: #6B4A00; }
+.est-status { margin: 8px 0 4px; font-size: 12.5px; line-height: 1.7; font-weight: 600; }
+.est-status .ok { color: #3F6B3F; }
+.est-status .no { color: var(--ink-mute); }
+.bt-table tr.est td { background: #FFFBF2; }
+.bt-table td .sub.est { color: #A0700A; }
