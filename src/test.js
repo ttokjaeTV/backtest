@@ -38,9 +38,12 @@ for (const [t, want] of [['SPY', 0.130], ['SCHD', 0.110], ['QQQ', 0.183]]) {
 }
 
 // 2) 국내 ETF — KRX 실제 종가+세이브로 분배금 재투자  vs  네이버 분배금 보정 가격만으로 구한 값
+//    저장 파일(history/kr_etf)은 최근 몇 달만 새로 받아 덧붙이므로, 새 분배금이 생기면 앞뒤 보정 기준이 섞인다.
+//    458730 은 2026-12-09 에 네이버에서 전 기간을 한 번에 받은 보정 종가(같은 기준)를 고정해 쓴다.
+const NAVER_FIXED = { '458730': new Map([['2023-06', 9079], ['2026-09', 14091]]) };
 for (const code of ['069500', '360750', '458730', '161510']) {
   const a = asset('K:' + code);
-  const nv = csvMap(path.join(D, `history/kr_etf/${code}.csv`));
+  const nv = NAVER_FIXED[code] || csvMap(path.join(D, `history/kr_etf/${code}.csv`));
   const s = [...a.px.keys()].filter(m => nv.has(m) && m >= '2014-12')[0], e = '2026-09';
   const r = BT.simulate({ ...base, assets: [a], start: s, end: e });
   const nvCagr = Math.pow(nv.get(e) / nv.get(s), 12 / r.n) - 1;
