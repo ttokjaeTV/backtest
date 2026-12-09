@@ -51,7 +51,8 @@
     .bt-grid { grid-template-columns: minmax(0, 1fr) 110px auto; gap: 10px; }
     .seg { display: flex; width: 100%; }
     .seg button { flex: 1; padding: 9px 6px; font-size: 13px; }
-    .bt-period input { font-size: 14px !important; padding-left: 8px; padding-right: 4px; }
+    .bt-period { flex-wrap: wrap; } /* 글씨를 키우면 끝 월이 아랫줄로 */
+    .bt-period input { font-size: 14px !important; padding-left: 8px; padding-right: 4px; flex-basis: 115px; }
     .bt-table { font-size: 12px; }
   }
   @media (max-width: 768px) {
