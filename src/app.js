@@ -253,7 +253,7 @@ function estSpans(list) {
 // 결과 r 에서 추정이 들어간 마지막 달(상장 첫 달 직전)과 상장 첫 달 — 상장 첫 달 수익률까지가 추정이다
 function estBounds(r) {
   if (!r.est) return null;
-  return { until: r.est.until, m0: fromNum(mnum(r.est.until) + 1) };
+  return { until: r.est.until, m0: r.est.all ? '9999-12' : fromNum(mnum(r.est.until) + 1) };   // 전부 추정이면 마지막 해도 '일부'가 아니라 '추정'
 }
 // 그해 월 수익률 중 추정(상장 첫 달까지)이 들어 있으면 '추정'(전부)·'일부 추정'
 function estYearTag(year, eb, pre = '', post = '') {
@@ -629,8 +629,9 @@ async function run() {
   } catch (e) { return showEmpty(escapeHtml(e.message)); }
   // 계산 기간 안에 추정 구간이 있는 종목만
   const used = hs.map((h, i) => ests[i] && ests[i].estUntil >= S.start
-    ? { name: U.get(h.key).label, proxy: ests[i].label, from: maxM(ests[i].estFrom, S.start), until: ests[i].estUntil } : null).filter(Boolean);
-  r.est = used.length ? { list: used, until: used.reduce((m, x) => maxM(m, x.until), '0000-00') } : null;
+    ? { name: U.get(h.key).label, proxy: ests[i].label, from: maxM(ests[i].estFrom, S.start), until: minM(ests[i].estUntil, S.end) } : null).filter(Boolean);   // '까지'는 고른 끝 월을 넘지 않는다
+  // all: 고른 끝 월까지 전부 추정 (끝 월이 상장 전이거나 상장 첫 달 — 첫 달 수익률도 추정)
+  r.est = used.length ? { list: used, until: used.reduce((m, x) => maxM(m, x.until), '0000-00'), all: ests.some(e => e && e.estUntil >= fromNum(mnum(S.end) - 1)) } : null;
   showEmpty('');
   render(r, hs, range, { initial, monthly });
   syncUrl();
