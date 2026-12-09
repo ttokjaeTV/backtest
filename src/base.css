@@ -381,6 +381,8 @@
   }
   .chart-container.lg { height: 360px; }
   .chart-container.sm { height: 300px; }
+  /* 글씨 크기(zoom) 때 Chart.js가 새 차트를 확대 비율만큼 크게 잡아 가로로 넘치는 것 방지 — Chart.js가 이 값을 읽어 상자 크기로 제한 */
+  .chart-container canvas { max-width: 100%; max-height: 100%; }
 
   /* 도넛 차트 그리드 */
   .donut-grid {
