@@ -2401,7 +2401,9 @@ function periodRange(useDaily) {              // false 를 주면 일별 대상 
   if (its.some(it => it.mk === 'U') && lo < FX_START) { lo = FX_START; limiter = null; }
   // 시작 달은 그 달 종가를 쓰므로 데이터 첫 달부터 가능
   const safeLo = its.some(it => it.mk === 'K' && it.kind === '주식') ? maxM(lo, KR_STOCK_SAFE_START) : lo;
-  return { lo, hi, safeLo, daily, est, estDaily: estMonthly,
+  // 추정이 들어가는 마지막 달 (추정 가능한 종목 중 가장 늦은 상장 첫 달의 직전 달)
+  const estUntil = est ? its.filter(it => estStartOf(it.key)).reduce((m, it) => maxM(m, fromNum(mnum(it.start) - 1)), '') : '';
+  return { lo, hi, safeLo, daily, est, estDaily: estMonthly, estUntil,
     limiter: its.length > 1 ? limiter : null, limStart: limiter ? startOf(limiter) : '' };
 }
 function applyPeriod() {
@@ -2416,7 +2418,7 @@ function applyPeriod() {
   if (mnum(S.end) - mnum(S.start) < 1) { S.start = fromNum(Math.max(mnum(r.lo), mnum(r.hi) - 1)); S.end = r.hi; }
   $s.value = S.start; $e.value = S.end;
   const n = mnum(S.end) - mnum(S.start);
-  $('period-hint').textContent = `${spanText(n)} · 가능 기간 ${r.lo} ~ ${r.hi}`;
+  $('period-hint').textContent = `${spanText(n)} · 가능 기간 ${r.lo} ~ ${r.hi}${r.estUntil && r.lo <= r.estUntil ? ` · ${r.estUntil}까지는 상장 전 추정` : ''}`;
   return r;
 }
 function quickPeriod(q) {
@@ -2611,7 +2613,7 @@ function render(r, hs, range, amt) {
   $('r-invested-sub').textContent = [amt.initial ? `처음 ${fmtWon(amt.initial)}` : '', amt.monthly ? (r.daily && S.freq !== 'm' ? `${freqText()} ${r.contribCount.toLocaleString()}번 (한 달 ${fmtWon(amt.monthly)})` : `월 ${fmtWon(amt.monthly)} × ${r.contribCount}번`) : ''].filter(Boolean).join(' + ');
   $('r-gain').textContent = (gain >= 0 ? '+' : '') + fmtWon(gain);
   $('r-gain').className = 'stat-value ' + cls(gain);
-  $('r-gain-sub').textContent = `원금 대비 ${pct(gain / r.invested)}`;
+  $('r-gain-sub').textContent = `원금 대비 ${pct(gain / r.invested)}${eb ? ' · 추정 포함' : ''}`;
   // 현금 수령이면 받은 배당은 재투자되지 않으므로 '실제 내 돈' 수익률(IRR)이 대표값, 시간가중(재투자 가정)은 보조
   const cashHead = !S.reinvest && r.irr != null && r.totalDiv > 0;
   const head = cashHead ? r.irr : r.cagr;
@@ -2631,7 +2633,10 @@ function render(r, hs, range, amt) {
     ['r-worst', 'r-best'].forEach(id => { $(id).textContent = '-'; $(id).className = 'stat-value'; $(id + '-sub').textContent = '1월~12월이 다 들어간 해가 없음'; });
   }
   $('r-div').textContent = fmtWon(r.totalDiv);
-  $('r-div-sub').textContent = r.totalDiv > 0 ? `최근 ${divAvgMonths(r)}개월 월평균 ${fmtWonFine(r.monthlyDivAvg)}` : '받은 배당 없음';
+  // 추정 구간(상장 첫 달까지)에 받은 배당 합계 — 여러 종목이면 다른 종목의 실제 분배금도 들어가므로 기간 뜻으로 적는다
+  const estDiv = eb ? r.rows.reduce((s, x) => s + (x.m <= eb.m0 ? x.div : 0), 0) : 0;
+  $('r-div-sub').textContent = (r.totalDiv > 0 ? `최근 ${divAvgMonths(r)}개월 월평균 ${fmtWonFine(r.monthlyDivAvg)}` : '받은 배당 없음') +
+    (estDiv > 0 ? ` · 추정 구간 중 받은 ${fmtWon(estDiv)} 포함` : '');
 
   drawCharts(r);
   drawTables(r, hs);
@@ -2720,6 +2725,11 @@ function baseOpts(yFmt) {
       y: { ticks: { font: { family: 'Pretendard' }, callback: v => yFmt(v, true) }, grid: { color: 'rgba(58,47,38,.07)' } } },
   };
 }
+// 말풍선 제목(날짜) 뒤에 '(추정)' — 추정 가격으로 평가한 점(0~iu 번째)만. 추정이 없으면 opts 그대로
+function estTip(opts, iu) {
+  if (iu >= 0) opts.plugins.tooltip.callbacks.title = it => it.length ? `${it[0].label}${it[0].dataIndex <= iu ? ' (추정)' : ''}` : '';
+  return opts;
+}
 function chart(id, cfg) { if (charts[id]) charts[id].destroy(); charts[id] = new Chart($(id), cfg); }
 const axisPct = (v, axis) => axis ? Math.round(v * 100) + '%' : (v * 100).toFixed(1) + '%';
 // 차트용 점 줄이기 — 일별은 수천 개라 구간별 마지막 값으로 줄이되, 낙폭은 구간 최저값을 남겨 바닥이 사라지지 않게 한다
@@ -2746,11 +2756,11 @@ function drawCharts(r) {
   chart('c1', { type: 'line', plugins: estPl, data: { labels: cs.labels, datasets: [
     { label: '최종 금액', data: cs.val, borderColor: COLORS[0], backgroundColor: 'rgba(217,84,43,.08)', fill: true, borderWidth: 2.2, pointRadius: 0, tension: .15, segment: seg },
     { label: '넣은 돈', data: cs.inv, borderColor: COLORS[3], borderDash: [6, 4], borderWidth: 1.8, pointRadius: 0, fill: false, stepped: true },
-  ] }, options: baseOpts(won) });
+  ] }, options: estTip(baseOpts(won), iu) });
   const p = axisPct;
   chart('c2', { type: 'line', plugins: iu >= 0 ? [estShade(Math.min(cs.labels.length - 1, iu + 1), false, true)] : [], data: { labels: cs.labels, datasets: [
     { label: '고점 대비', data: cs.dd, borderColor: '#2E5E8A', backgroundColor: 'rgba(46,94,138,.15)', fill: true, borderWidth: 1.6, pointRadius: 0, tension: .1, segment: seg },
-  ] }, options: Object.assign(baseOpts(p), { plugins: { legend: { display: false }, tooltip: { callbacks: { label: c => `고점 대비 ${p(c.parsed.y)}` } } } }) });
+  ] }, options: estTip(Object.assign(baseOpts(p), { plugins: { legend: { display: false }, tooltip: { callbacks: { label: c => `고점 대비 ${p(c.parsed.y)}` } } } }), iu) });
   const ys = r.yearly;
   // 추정이 들어간 해는 막대를 옅게 + 회색 바탕
   const yt = ys.map(y => estYearTag(y.year, eb)), yu = yt.reduce((k, t, i) => (t ? i : k), -1);
@@ -2786,8 +2796,8 @@ function drawTables(r, hs) {
 function drawInsight(r, hs, rec) {
   const names = hs.map(h => U.get(h.key).label);
   const who = names.length === 1 ? names[0] : `${names[0]} 등 ${names.length}종목`;
-  $('insight-title').textContent = `${r.daily ? r.labels[0] : S.start}부터 ${spanText(r.spanMonths)}, 넣은 돈 ${fmtWon(r.invested)} → ${fmtWon(r.finalValue)}`;
-  let d = `${escapeHtml(who)}에 투자했다면 연평균 <strong>${pct(r.cagr)}</strong>(배당 포함, 상품 자체 성과)였습니다. `;
+  $('insight-title').textContent = `${r.daily ? r.labels[0] : S.start}부터 ${spanText(r.spanMonths)}, 넣은 돈 ${fmtWon(r.invested)} → ${fmtWon(r.finalValue)}${r.est ? ' (상장 전 추정 포함)' : ''}`;
+  let d = `${escapeHtml(who)}에 투자했다면 연평균 <strong>${pct(r.cagr)}</strong>(배당 포함, 상품 자체 성과${r.est ? ', 상장 전 추정 포함' : ''})였습니다. `;
   if (!S.reinvest && r.irr != null && r.totalDiv > 0)
     d += `다만 이 숫자는 배당을 바로 재투자했다고 가정한 값이고, 배당을 현금으로 받아 쌓아 두면 <strong>실제 내 돈 기준으로는 연 ${pct(r.irr)}</strong>입니다. `;
   const eb = estBounds(r), mddEst = estPeak(r, eb);
